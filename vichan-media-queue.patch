@@ -1,0 +1,657 @@
+diff --git a/inc/config.php b/inc/config.php
+index bdba69e8..f9a7589f 100644
+--- a/inc/config.php
++++ b/inc/config.php
+@@ -1683,6 +1683,13 @@
+ 	$config['mod']['deletebyip'] = MOD;
+ 	// Delete all posts by IP across all boards
+ 	$config['mod']['deletebyip_global'] = ADMIN;
++
++	// Media pre-approval. 'dir' must be writable by PHP and outside the web root.
++	$config['media_queue'] = [
++		'enabled' => false,
++		'dir' => '',
++		'perm' => ['review' => JANITOR, 'ban_short' => JANITOR],
++	];
+ 	// Sticky a thread
+ 	$config['mod']['sticky'] = MOD;
+ 	// Cycle a thread
+diff --git a/inc/functions.php b/inc/functions.php
+index 75f05a3e..1c05ef6e 100755
+--- a/inc/functions.php
++++ b/inc/functions.php
+@@ -888,6 +888,8 @@ function insertFloodPost(array $post) {
+ 	$query->execute() or error(db_error($query));
+ }
+ 
++require_once __DIR__ . '/mediaqueue.php';
++
+ function post(array $post) {
+ 	global $pdo, $board;
+ 	$query = prepare(sprintf("INSERT INTO ``posts_%s`` VALUES ( NULL, :thread, :subject, :email, :name, :trip, :capcode, :body, :body_nomarkup, :time, :time, :files, :num_files, :filehash, :password, :ip, :sticky, :locked, :cycle, 0, :embed, :slug)", $board['uri']));
+@@ -1013,6 +1015,9 @@ function deleteFile($id, $remove_entirely_if_already=true, $file=null) {
+ 	if ($files[0]->file == 'deleted' && $post['num_files'] == 1 && !$post['thread'])
+ 		return; // Can't delete OP's image completely.
+ 
++	if (MediaQueue::enabled())
++		MediaQueue::discard($board['uri'], (int)$id, $file);
++
+ 	$query = prepare(sprintf("UPDATE ``posts_%s`` SET `files` = :file WHERE `id` = :id", $board['uri']));
+ 	if (($file && $file_to_delete->file == 'deleted') && $remove_entirely_if_already) {
+ 		// Already deleted; remove file fully
+@@ -1029,6 +1034,7 @@ function deleteFile($id, $remove_entirely_if_already=true, $file=null) {
+ 				// Delete file
+ 				file_unlink($board['dir'] . $config['dir']['img'] . $f->file);
+ 				$files[$i]->file = 'deleted';
++				unset($files[$i]->pending);
+ 			}
+ 		}
+ 	}
+@@ -1090,6 +1096,8 @@ function deletePost($id, $error_if_doesnt_exist=true, $rebuild_after=true) {
+ 	// Delete posts and maybe replies
+ 	while ($post = $query->fetch(PDO::FETCH_ASSOC)) {
+ 		event('delete', $post);
++		if (MediaQueue::enabled())
++			MediaQueue::discard($board['uri'], (int)$post['id']);
+ 
+ 		$thread_id = $post['thread'];
+ 		if (!$post['thread']) {
+diff --git a/inc/mediaqueue.php b/inc/mediaqueue.php
+new file mode 100644
+index 00000000..dfd726a5
+--- /dev/null
++++ b/inc/mediaqueue.php
+@@ -0,0 +1,192 @@
++<?php
++/*
++ * Media pre-approval queue. Unapproved files live outside the web root; the post's
++ * `files` JSON holds a "deleted" stand-in flagged `pending`, so every existing
++ * consumer (API, catalog, themes, deletion) already refuses to link it.
++ */
++
++class MediaQueue {
++	static public function enabled(): bool {
++		global $config;
++		return !empty($config['media_queue']['enabled']);
++	}
++
++	// Fails closed: a misconfigured directory rejects uploads and never publishes them.
++	static private function dir(): string {
++		global $config;
++		$dir = realpath($config['media_queue']['dir'] ?? '') ?: '';
++		$root = realpath(dirname(__DIR__));
++		if ($dir === '' || !is_dir($dir) || !is_writable($dir))
++			error('Media queue directory is missing or not writable.');
++		if (strpos($dir . '/', $root . '/') === 0)
++			error('Media queue directory must be outside the web root.');
++		return $dir;
++	}
++
++	static public function path(array $row, string $which): string {
++		return self::dir() . '/' . $row['board'] . '-' . $which . '-' .
++			basename($which == 'full' ? $row['file_name'] : $row['thumb_name']);
++	}
++
++	static public function hasThumbFile(?string $thumb): bool {
++		return $thumb !== null && $thumb !== '' && $thumb !== 'file' && $thumb !== 'spoiler';
++	}
++
++	// Called right before the post is inserted. Returns rows to record once the id is known.
++	static public function hold(array &$post): array {
++		global $board, $config;
++		$rows = [];
++		foreach ($post['files'] as $i => $f) {
++			if (empty($f['file']) || $f['file'] === 'deleted')
++				continue;
++			$thumb = $f['thumb'] ?? 'file';
++			if (self::hasThumbFile($thumb))
++				$thumb = basename($thumb);
++			$row = ['board' => $board['uri'], 'idx' => $i, 'file_name' => basename($f['file']), 'thumb_name' => $thumb];
++			$original = $f;
++			unset($original['tmp_name'], $original['file_path'], $original['thumb_path']);
++			$original['file'] = $row['file_name'];
++			$original['thumb'] = $thumb;
++			$row['meta'] = json_encode($original);
++
++			$moves = [[$board['dir'] . $config['dir']['img'] . $row['file_name'], self::path($row, 'full')]];
++			if (self::hasThumbFile($thumb))
++				$moves[] = [$board['dir'] . $config['dir']['thumb'] . $thumb, self::path($row, 'thumb')];
++			foreach ($moves as [$from, $to]) {
++				if (!@rename($from, $to)) {
++					undoImage($post);
++					error('Could not hold the upload for review.');
++				}
++			}
++
++			$post['files'][$i] = [
++				'file' => 'deleted',
++				'pending' => 1,
++				'thumbwidth' => $f['thumbwidth'] ?? 125,
++				'thumbheight' => $f['thumbheight'] ?? 125,
++			];
++			$rows[] = $row;
++		}
++		return $rows;
++	}
++
++	static public function record(array $rows, int $postId): void {
++		foreach ($rows as $row) {
++			$query = prepare("INSERT INTO ``media_queue`` (`board`,`post`,`idx`,`file_name`,`thumb_name`,`meta`,`created`,`status`)
++				VALUES (:board,:post,:idx,:file_name,:thumb_name,:meta,:created,'pending')");
++			foreach ($row as $k => $v)
++				$query->bindValue(':' . $k, $v);
++			$query->bindValue(':post', $postId, PDO::PARAM_INT);
++			$query->bindValue(':created', time(), PDO::PARAM_INT);
++			$query->execute() or error(db_error($query));
++		}
++	}
++
++	static public function get(int $id): ?array {
++		$query = prepare("SELECT * FROM ``media_queue`` WHERE `id` = :id");
++		$query->bindValue(':id', $id, PDO::PARAM_INT);
++		$query->execute() or error(db_error($query));
++		return $query->fetch(PDO::FETCH_ASSOC) ?: null;
++	}
++
++	// Atomic transition so two janitors cannot act on the same item.
++	static public function claim(int $id, string $from, string $to): bool {
++		$query = prepare("UPDATE ``media_queue`` SET `status` = :to WHERE `id` = :id AND `status` = :from");
++		$query->bindValue(':to', $to);
++		$query->bindValue(':id', $id, PDO::PARAM_INT);
++		$query->bindValue(':from', $from);
++		$query->execute() or error(db_error($query));
++		return $query->rowCount() === 1;
++	}
++
++	static public function drop(array $row): void {
++		@unlink(self::path($row, 'full'));
++		if (self::hasThumbFile($row['thumb_name']))
++			@unlink(self::path($row, 'thumb'));
++		$query = prepare("DELETE FROM ``media_queue`` WHERE `id` = :id");
++		$query->bindValue(':id', $row['id'], PDO::PARAM_INT);
++		$query->execute() or error(db_error($query));
++	}
++
++	// Post or file deleted elsewhere. Rows with status 'held' (evidence) are never touched.
++	static public function discard(string $uri, int $postId, $idx = null): void {
++		$query = prepare("SELECT * FROM ``media_queue`` WHERE `board` = :board AND `post` = :post AND `status` = 'pending'");
++		$query->bindValue(':board', $uri);
++		$query->bindValue(':post', $postId, PDO::PARAM_INT);
++		$query->execute() or error(db_error($query));
++		foreach ($query->fetchAll(PDO::FETCH_ASSOC) as $row)
++			if ($idx === null || $idx === false || (int)$idx === (int)$row['idx'])
++				self::drop($row);
++	}
++
++	static public function assertNoPending(string $uri, int $postId): void {
++		$query = prepare(sprintf("SELECT COUNT(*) FROM ``media_queue`` WHERE `board` = :board AND `status` = 'pending'
++			AND `post` IN (SELECT `id` FROM ``posts_%s`` WHERE `id` = :id OR `thread` = :id2)", $uri));
++		$query->bindValue(':board', $uri);
++		$query->bindValue(':id', $postId, PDO::PARAM_INT);
++		$query->bindValue(':id2', $postId, PDO::PARAM_INT);
++		$query->execute() or error(db_error($query));
++		if ($query->fetchColumn())
++			error('Review the pending media in this post/thread before moving it.');
++	}
++
++	// Caller has already claimed the row as 'working'.
++	static public function publish(array $row, bool $spoiler): bool {
++		global $board, $config;
++		$lock = prepare("SELECT GET_LOCK(:name, 10)");
++		$lock->bindValue(':name', 'mq_' . $row['board'] . '_' . $row['post']);
++		$lock->execute() or error(db_error($lock));
++		if ($lock->fetchColumn() != 1)
++			return false;
++
++		$query = prepare(sprintf("SELECT `files`, `thread` FROM ``posts_%s`` WHERE `id` = :id", $board['uri']));
++		$query->bindValue(':id', $row['post'], PDO::PARAM_INT);
++		$query->execute() or error(db_error($query));
++		$post = $query->fetch(PDO::FETCH_ASSOC);
++		$files = $post ? json_decode($post['files'], true) : null;
++		$ok = false;
++
++		if (empty($files[$row['idx']]['pending'])) {
++			self::drop($row);
++		} else {
++			$meta = json_decode($row['meta'], true);
++			$full = self::path($row, 'full');
++			$public = $board['dir'] . $config['dir']['img'] . $row['file_name'];
++			$hasThumb = self::hasThumbFile($row['thumb_name']);
++			$publicThumb = $board['dir'] . $config['dir']['thumb'] . $row['thumb_name'];
++
++			if (is_file($full) && (!$hasThumb || is_file(self::path($row, 'thumb'))) && @rename($full, $public)) {
++				@chmod($public, 0644);
++				if ($spoiler) {
++					$size = @getimagesize($config['spoiler_image']);
++					$meta['thumb'] = 'spoiler';
++					$meta['thumbwidth'] = $size[0];
++					$meta['thumbheight'] = $size[1];
++				} elseif ($hasThumb) {
++					if (!@rename(self::path($row, 'thumb'), $publicThumb)) {
++						@rename($public, $full);
++						self::unlock($row);
++						return false;
++					}
++					@chmod($publicThumb, 0644);
++				}
++				$files[$row['idx']] = $meta;
++				$update = prepare(sprintf("UPDATE ``posts_%s`` SET `files` = :files WHERE `id` = :id", $board['uri']));
++				$update->bindValue(':files', json_encode($files));
++				$update->bindValue(':id', $row['post'], PDO::PARAM_INT);
++				$update->execute() or error(db_error($update));
++				self::drop($row); // removes the leftover spoilered thumb and the row
++				buildThread($post['thread'] ? $post['thread'] : $row['post']);
++				$ok = true;
++			}
++		}
++		self::unlock($row);
++		return $ok;
++	}
++
++	static private function unlock(array $row): void {
++		$query = prepare("SELECT RELEASE_LOCK(:name)");
++		$query->bindValue(':name', 'mq_' . $row['board'] . '_' . $row['post']);
++		$query->execute() or error(db_error($query));
++	}
++}
+diff --git a/inc/mod/mediaqueue.php b/inc/mod/mediaqueue.php
+new file mode 100644
+index 00000000..914f6325
+--- /dev/null
++++ b/inc/mod/mediaqueue.php
+@@ -0,0 +1,217 @@
++<?php
++require_once 'inc/mediaqueue.php';
++
++// Returns the ban lengths this staff member may issue on this board.
++function media_queue_ban_lengths(string $uri): array {
++	global $config;
++	$lengths = [];
++	if (hasPermission($config['media_queue']['perm']['ban_short'], $uri))
++		$lengths += ['1d' => '1 day', '3d' => '3 days'];
++	if (hasPermission($config['mod']['ban'], $uri))
++		$lengths += ['1w' => '1 week', '30d' => '30 days', 'perm' => 'Permanent'];
++	return $lengths;
++}
++
++function mod_media_queue(Vichan\Context $ctx) {
++	global $mod, $config;
++	$perm = $config['media_queue']['perm'];
++	if (!hasPermission($perm['review']))
++		error($config['error']['noaccess']);
++
++	$query = query("SELECT * FROM ``media_queue`` WHERE `status` = 'pending' ORDER BY `created` ASC LIMIT 500")
++		or error(db_error());
++	$items = [];
++	$orphans = 0;
++	foreach ($query->fetchAll(PDO::FETCH_ASSOC) as $row) {
++		if (count($items) >= 50)
++			break;
++		if (!openBoard($row['board']) || !hasPermission($perm['review'], $row['board']))
++			continue;
++		$q = prepare(sprintf("SELECT `id`,`thread`,`subject`,`name`,`trip`,`body_nomarkup`,`ip` FROM ``posts_%s`` WHERE `id` = :id", $row['board']));
++		$q->bindValue(':id', $row['post'], PDO::PARAM_INT);
++		$q->execute() or error(db_error($q));
++		if (!$post = $q->fetch(PDO::FETCH_ASSOC)) {
++			MediaQueue::drop($row);
++			$orphans++;
++			continue;
++		}
++		$meta = json_decode($row['meta'], true);
++		$items[] = [
++			'row' => $row,
++			'post' => $post,
++			'meta' => $meta,
++			'video' => in_array($meta['extension'] ?? '', ['webm', 'mp4']),
++			'has_thumb' => MediaQueue::hasThumbFile($row['thumb_name']),
++			'cloaked' => cloak_ip($post['ip']),
++			'lengths' => media_queue_ban_lengths($row['board']),
++			'can_wipe' => hasPermission($config['mod']['deletebyip'], $row['board']),
++			'link' => '?/' . sprintf($config['board_path'], $row['board']) . $config['dir']['res'] .
++				sprintf($config['file_page'], $post['thread'] ?: $post['id']) . '#' . $post['id'],
++		];
++	}
++
++	$held = query("SELECT COUNT(*) FROM ``media_queue`` WHERE `status` <> 'pending'") or error(db_error());
++
++	mod_page('Media queue', 'mod/media_queue.html', [
++		'items' => $items,
++		'held' => $held->fetchColumn(),
++		'token' => make_secure_link_token('media-queue/act'),
++	], $mod);
++}
++
++function mod_media_queue_file(Vichan\Context $ctx, $id, $which) {
++	global $config;
++	$row = MediaQueue::get((int)$id);
++	if (!$row || $row['status'] !== 'pending')
++		error($config['error']['404']);
++	if (!hasPermission($config['media_queue']['perm']['review'], $row['board']))
++		error($config['error']['noaccess']);
++	if ($which == 'thumb' && !MediaQueue::hasThumbFile($row['thumb_name']))
++		error($config['error']['404']);
++	$path = MediaQueue::path($row, $which);
++	if (!is_file($path))
++		error($config['error']['404']);
++
++	$types = ['jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'png' => 'image/png', 'gif' => 'image/gif',
++		'webp' => 'image/webp', 'bmp' => 'image/bmp', 'webm' => 'video/webm', 'mp4' => 'video/mp4'];
++	$ext = strtolower(pathinfo($path, PATHINFO_EXTENSION));
++	while (ob_get_level())
++		ob_end_clean();
++	header('Content-Type: ' . ($types[$ext] ?? 'application/octet-stream'));
++	if (!isset($types[$ext]))
++		header('Content-Disposition: attachment');
++	header('Content-Length: ' . filesize($path));
++	header('X-Content-Type-Options: nosniff');
++	header("Content-Security-Policy: default-src 'none'; sandbox");
++	header('Cache-Control: private, no-store');
++	readfile($path);
++}
++
++function media_queue_rebuild(string $uri): void {
++	buildIndex();
++	Vichan\Functions\Theme\rebuild_themes('post-thread', $uri);
++}
++
++function mod_media_queue_act(Vichan\Context $ctx) {
++	global $config, $board;
++	$config['try_smarter'] = false; // rebuild every index page
++	$perm = $config['media_queue']['perm'];
++	$action = $_POST['action'] ?? '';
++
++	if ($action === 'approve_selected') {
++		$boards = [];
++		foreach (array_slice((array)($_POST['ids'] ?? []), 0, 50) as $id) {
++			$row = MediaQueue::get((int)$id);
++			if (!$row || !openBoard($row['board']) || !hasPermission($perm['review'], $row['board']))
++				continue;
++			if (!MediaQueue::claim($row['id'], 'pending', 'working'))
++				continue;
++			if (MediaQueue::publish($row, false)) {
++				modLog("Approved media on post #{$row['post']}");
++				$boards[$row['board']] = true;
++			} else {
++				MediaQueue::claim($row['id'], 'working', 'pending');
++			}
++		}
++		foreach (array_keys($boards) as $uri) {
++			openBoard($uri);
++			media_queue_rebuild($uri);
++		}
++		header('Location: ?/media-queue', true, 303);
++		return;
++	}
++
++	$row = MediaQueue::get((int)($_POST['id'] ?? 0));
++	if (!$row || $row['status'] !== 'pending')
++		error('That item was already handled.');
++	$uri = $row['board'];
++	if (!openBoard($uri) || !hasPermission($perm['review'], $uri))
++		error($config['error']['noaccess']);
++
++	$query = prepare(sprintf("SELECT * FROM ``posts_%s`` WHERE `id` = :id", $uri));
++	$query->bindValue(':id', $row['post'], PDO::PARAM_INT);
++	$query->execute() or error(db_error($query));
++	if (!$post = $query->fetch(PDO::FETCH_ASSOC)) {
++		MediaQueue::drop($row);
++		error('That post no longer exists.');
++	}
++
++	// Every permission and input check happens before anything is changed.
++	$known = ['approve', 'spoiler', 'reject', 'delete_post', 'ban', 'wipe', 'escalate'];
++	if (!in_array($action, $known, true))
++		error('Unknown action.');
++	if (in_array($action, ['delete_post', 'ban', 'wipe'], true) && !hasPermission($config['mod']['delete'], $uri))
++		error($config['error']['noaccess']);
++	if ($action === 'wipe' && !hasPermission($config['mod']['deletebyip'], $uri))
++		error($config['error']['noaccess']);
++	$destroys_thread = !$post['thread'] && in_array($action, ['delete_post', 'ban', 'wipe', 'escalate'], true);
++	if (($destroys_thread || in_array($action, ['wipe', 'escalate'], true)) && empty($_POST['confirm']))
++		error('Tick the confirm box for thread deletion, wipe or escalate.');
++
++	$length = $_POST['length'] ?? '';
++	$reason = trim($_POST['reason'] ?? '');
++	if ($action === 'ban') {
++		if (!isset(media_queue_ban_lengths($uri)[$length]))
++			error($config['error']['noaccess']);
++		if ($reason === '')
++			error('A ban needs a reason.');
++	}
++
++	if (!MediaQueue::claim($row['id'], 'pending', $action === 'escalate' ? 'held' : 'working'))
++		error('Another janitor got there first.');
++
++	if ($action === 'approve' || $action === 'spoiler') {
++		if (!MediaQueue::publish($row, $action === 'spoiler')) {
++			MediaQueue::claim($row['id'], 'working', 'pending');
++			error('Approve failed: check the queue directory and permissions.');
++		}
++		modLog("Approved media on post #{$row['post']}" . ($action === 'spoiler' ? ' as spoiler' : ''));
++	} elseif ($action === 'reject') {
++		$files = json_decode($post['files'], true);
++		$files[$row['idx']]['file'] = 'deleted';
++		unset($files[$row['idx']]['pending']);
++		$update = prepare(sprintf("UPDATE ``posts_%s`` SET `files` = :files WHERE `id` = :id", $uri));
++		$update->bindValue(':files', json_encode($files));
++		$update->bindValue(':id', $row['post'], PDO::PARAM_INT);
++		$update->execute() or error(db_error($update));
++		MediaQueue::drop($row);
++		buildThread($post['thread'] ?: $row['post']);
++		modLog("Rejected media on post #{$row['post']}");
++	} else {
++		if ($action === 'ban' || $action === 'escalate') {
++			$snapshot = $config['ban_show_post'] ? $post : false;
++			if ($action === 'escalate') {
++				Bans::new_ban(cloak_ip($post['ip']), 'Illegal content', false, false, false, $snapshot);
++			} else {
++				$seconds = ['1d' => 86400, '3d' => 259200, '1w' => 604800, '30d' => 2592000, 'perm' => false];
++				Bans::new_ban(cloak_ip($post['ip']), $reason, $seconds[$length], $uri, false, $snapshot);
++			}
++		}
++		if ($action === 'escalate') {
++			// Keep the evidence and the uploader details for the admin's report.
++			$record = ['board' => $uri, 'post' => $row['post'], 'ip' => $post['ip'], 'time' => $post['time'],
++				'file' => basename(MediaQueue::path($row, 'full')), 'meta' => json_decode($row['meta'], true)];
++			$update = prepare("UPDATE ``media_queue`` SET `meta` = :meta WHERE `id` = :id");
++			$update->bindValue(':meta', json_encode($record));
++			$update->bindValue(':id', $row['id'], PDO::PARAM_INT);
++			$update->execute() or error(db_error($update));
++			modLog("ESCALATED media queue item #{$row['id']} (post #{$row['post']}) for admin review");
++		} else {
++			MediaQueue::drop($row);
++		}
++
++		$ids = [$row['post']];
++		if ($action === 'wipe') {
++			$q = prepare(sprintf("SELECT `id` FROM ``posts_%s`` WHERE `ip` = :ip", $uri));
++			$q->bindValue(':ip', $post['ip']);
++			$q->execute() or error(db_error($q));
++			$ids = $q->fetchAll(PDO::FETCH_COLUMN);
++		}
++		foreach ($ids as $pid)
++			deletePost($pid, false);
++		modLog(ucfirst(str_replace('_', ' ', $action)) . " from media queue: post #{$row['post']}");
++	}
++
++	media_queue_rebuild($uri);
++	header('Location: ?/media-queue', true, 303);
++}
+diff --git a/inc/mod/pages.php b/inc/mod/pages.php
+index 91fcd358..16edf1f3 100644
+--- a/inc/mod/pages.php
++++ b/inc/mod/pages.php
+@@ -1315,6 +1315,9 @@ function mod_move_reply(Context $ctx, $originBoard, $postID) {
+ 	if (!hasPermission($config['mod']['move'], $originBoard))
+ 		error($config['error']['noaccess']);
+ 
++	if (MediaQueue::enabled())
++		MediaQueue::assertNoPending($originBoard, (int)$postID);
++
+ 	$query = prepare(sprintf('SELECT * FROM ``posts_%s`` WHERE `id` = :id', $originBoard));
+ 	$query->bindValue(':id', $postID);
+ 	$query->execute() or error(db_error($query));
+@@ -1428,6 +1431,9 @@ function mod_move(Context $ctx, $originBoard, $postID) {
+ 	if (!hasPermission($config['mod']['move'], $originBoard))
+ 		error($config['error']['noaccess']);
+ 
++	if (MediaQueue::enabled())
++		MediaQueue::assertNoPending($originBoard, (int)$postID);
++
+ 	$query = prepare(sprintf('SELECT * FROM ``posts_%s`` WHERE `id` = :id AND `thread` IS NULL', $originBoard));
+ 	$query->bindValue(':id', $postID);
+ 	$query->execute() or error(db_error($query));
+diff --git a/mod.php b/mod.php
+index b23c75de..5e9b905a 100644
+--- a/mod.php
++++ b/mod.php
+@@ -10,6 +10,7 @@ if ($config['debug']) {
+ }
+ 
+ require_once 'inc/mod/pages.php';
++require_once 'inc/mod/mediaqueue.php';
+ 
+ 
+ $ctx = Vichan\build_context($config);
+@@ -101,6 +102,10 @@ $pages = [
+ 	//'/debug/recent'				=> 'debug_recent_posts',
+ 	//'/debug/sql'				=> 'secure_POST debug_sql',
+ 
++	'/media-queue'				=> 'media_queue',
++	'/media-queue/act'			=> 'secure_POST media_queue_act',
++	'/media-queue/file/(\d+)/(thumb|full)'	=> 'media_queue_file',
++
+ 	// This should always be at the end:
+ 	'/(\%b)/'										=> 'view_board',
+ 	'/(\%b)/' . preg_quote($config['file_index'], '!')					=> 'view_board',
+diff --git a/post.php b/post.php
+index a14beb09..f26e90b7 100644
+--- a/post.php
++++ b/post.php
+@@ -918,6 +918,9 @@ if (isset($_POST['delete'])) {
+ 				if (sizeof($_FILES) > 1)
+ 					$file['file_id'] .= "-$i";
+ 
++				if (MediaQueue::enabled() && !$post['mod'])
++					$file['file_id'] .= '-' . bin2hex(random_bytes(8));
++
+ 				$file['file'] = $board['dir'] . $config['dir']['img'] . $file['file_id'] . '.' . $file['extension'];
+ 				$file['thumb'] = $board['dir'] . $config['dir']['thumb'] . $file['file_id'] . '.' . ($config['thumb_ext'] ? $config['thumb_ext'] : $file['extension']);
+ 				$post['files'][] = $file;
+@@ -1277,7 +1280,12 @@ if (isset($_POST['delete'])) {
+ 
+ 	$post['num_files'] = sizeof($post['files']);
+ 
++	$held = [];
++	if (MediaQueue::enabled() && !$post['mod'] && $post['has_file'])
++		$held = MediaQueue::hold($post);
++
+ 	$post['id'] = $id = post($post);
++	MediaQueue::record($held, (int)$id);
+ 	$post['slug'] = slugify($post);
+ 
+ 
+diff --git a/templates/mod/media_queue.html b/templates/mod/media_queue.html
+new file mode 100644
+index 00000000..757f0341
+--- /dev/null
++++ b/templates/mod/media_queue.html
+@@ -0,0 +1,63 @@
++<style>
++.mq{display:flex;gap:1em;flex-wrap:wrap;border-bottom:1px solid #999;padding:1em 0;text-align:left}
++.mq-media{width:260px;max-width:100%}
++.mq-media img,.mq-media video{max-width:100%;max-height:260px;filter:blur(18px);transition:filter .15s}
++.mq-media a:hover img,.mq-media a:focus img,.mq-media video:hover,.mq-media video:focus{filter:none}
++.mq-info{flex:1;min-width:260px}
++.mq-body{white-space:pre-wrap;word-break:break-word;max-height:8em;overflow:auto}
++.mq-info form{margin:.4em 0}
++</style>
++<p>{{ items|length }} shown (oldest first, 50 max). {{ held }} held or in progress. Previews are blurred until hovered.</p>
++<form id="mq-bulk" method="post" action="?/media-queue/act">
++	<input type="hidden" name="token" value="{{ token }}">
++	<button name="action" value="approve_selected">Approve selected</button>
++</form>
++{% for item in items %}
++<div class="mq">
++	<div class="mq-media">
++		{% if item.video %}
++			<video controls muted preload="metadata" src="?/media-queue/file/{{ item.row.id }}/full"></video>
++		{% elseif item.has_thumb %}
++			<a href="?/media-queue/file/{{ item.row.id }}/full" target="_blank" rel="noopener"><img src="?/media-queue/file/{{ item.row.id }}/thumb" alt="pending upload"></a>
++		{% else %}
++			<a href="?/media-queue/file/{{ item.row.id }}/full">Open or download file</a>
++		{% endif %}
++	</div>
++	<div class="mq-info">
++		<label><input type="checkbox" name="ids[]" value="{{ item.row.id }}" form="mq-bulk"> Select</label>
++		<p>/{{ item.row.board|e }}/ <a href="{{ item.link|e }}">#{{ item.post.id }}</a>
++			{% if not item.post.thread %}<strong>(opening post)</strong>{% endif %}
++			by {{ item.post.name|e }}{{ item.post.trip|e }},
++			<a href="?/IP/{{ item.cloaked|e }}">{{ item.cloaked|e }}</a></p>
++		<p>{{ item.meta.filename|e }} ({{ item.meta.size }} bytes{% if item.meta.width %}, {{ item.meta.width }}x{{ item.meta.height }}{% endif %})</p>
++		<p><strong>{{ item.post.subject|e }}</strong></p>
++		<div class="mq-body">{{ item.post.body_nomarkup|e }}</div>
++		<form method="post" action="?/media-queue/act">
++			<input type="hidden" name="token" value="{{ token }}">
++			<input type="hidden" name="id" value="{{ item.row.id }}">
++			<p>
++				<button name="action" value="approve">Approve</button>
++				<button name="action" value="spoiler">Approve as spoiler</button>
++				<button name="action" value="reject">Reject file</button>
++				<button name="action" value="delete_post">Delete post</button>
++			</p>
++			{% if item.lengths|length %}
++			<p>
++				<input type="text" name="reason" placeholder="Ban reason" maxlength="200">
++				<select name="length">
++					{% for value,label in item.lengths %}<option value="{{ value }}">{{ label }}</option>{% endfor %}
++				</select>
++				<button name="action" value="ban">Ban and delete</button>
++			</p>
++			{% endif %}
++			<p>
++				<label><input type="checkbox" name="confirm" value="1"> Confirm</label>
++				{% if item.can_wipe %}<button name="action" value="wipe">Wipe this IP on this board</button>{% endif %}
++				<button name="action" value="escalate">Escalate: illegal content</button>
++			</p>
++		</form>
++	</div>
++</div>
++{% else %}
++<p>Queue is empty.</p>
++{% endfor %}
+diff --git a/templates/post/fileinfo.html b/templates/post/fileinfo.html
+index ae1dc092..14145cf4 100644
+--- a/templates/post/fileinfo.html
++++ b/templates/post/fileinfo.html
+@@ -4,7 +4,9 @@
+ 	<div class="files {% if post.num_files > 1 %} multifile{% endif %}">
+ 	{% for file in post.files %}
+ 		<div class="file{% if post.num_files > 1 %} multifile" style="width:{{ file.thumbwidth + 40 }}px"{% else %}"{% endif %}>
+-	{% if file.file == 'deleted' %}
++	{% if file.pending %}
++		<p class="fileinfo" style="border:1px dashed;padding:2em 1em;float:left;margin-right:20px">File awaiting approval</p>
++	{% elseif file.file == 'deleted' %}
+ 		<img class="post-image deleted" src="{{ config.root }}{{ config.image_deleted }}" alt="" />
+ 	{% else %}
+ 		<p class="fileinfo"><span>File: <a href="{{ config.uri_img }}{{ file.file }}">{{ file.file }}</a></span><span class="unimportant">
+diff --git a/tools/media_queue.sql b/tools/media_queue.sql
+new file mode 100644
+index 00000000..901e316e
+--- /dev/null
++++ b/tools/media_queue.sql
+@@ -0,0 +1,14 @@
++CREATE TABLE IF NOT EXISTS `media_queue` (
++  `id` int unsigned NOT NULL AUTO_INCREMENT,
++  `board` varchar(58) NOT NULL,
++  `post` int unsigned NOT NULL,
++  `idx` smallint unsigned NOT NULL,
++  `file_name` varchar(255) NOT NULL,
++  `thumb_name` varchar(255) NOT NULL,
++  `meta` text NOT NULL,
++  `created` int unsigned NOT NULL,
++  `status` varchar(10) NOT NULL DEFAULT 'pending',
++  PRIMARY KEY (`id`),
++  KEY `status_created` (`status`,`created`),
++  KEY `board_post` (`board`,`post`)
++) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
