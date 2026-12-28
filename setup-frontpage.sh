@@ -12,10 +12,14 @@ require_once 'inc/bootstrap.php';
 $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
 $boards = require 'inc/visible-boards.php';
 foreach ($boards as &$b) {
-    $q = query(sprintf('SELECT COUNT(*) FROM ``posts_%s`` WHERE `time` > %d', $b['uri'], time() - 3600)) or error(db_error());
-    $b['pph'] = (int)$q->fetchColumn();
+    $q = query(sprintf('SELECT COALESCE(SUM(`time` > %d), 0) AS pph,
+        COUNT(DISTINCT CASE WHEN `time` > %d THEN `ip` END) AS posters,
+        COALESCE(MAX(`id`), 0) AS posts FROM ``posts_%s``',
+        time() - 3600, time() - 259200, $b['uri'])) or error(db_error());
+    $b += $q->fetch(PDO::FETCH_ASSOC);
 }
 unset($b);
+usort($boards, fn($x, $y) => $y['pph'] <=> $x['pph']);
 ?>
 <!doctype html>
 <html lang="en">
@@ -24,18 +28,30 @@ unset($b);
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>soyteen.party</title>
 <link rel="stylesheet" href="/stylesheets/style.css">
-<script src="/js/boardbar-v3.js"></script>
+<script src="/js/boardbar-v4.js"></script>
 <style>
-  .boards { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin: 30px 8px; }
-  .boards a { display: block; min-width: 130px; padding: 14px; border: 1px solid; text-align: center; }
+  .wrap { overflow-x: auto; margin: 24px 8px; }
+  table.boards { margin: auto; max-width: 560px; border-collapse: collapse; border: 1px solid #000; background: #fff; color: #000; }
+  .boards th { background: #98e; text-align: left; }
+  .boards th, .boards td { padding: 3px 6px; }
+  .boards td { border-top: 1px solid #bbc; }
 </style>
 </head>
 <body>
 <header><h1>soyteen.party</h1></header>
-<div class="boards">
+<div class="wrap">
+<table class="boards">
+  <tr><th>Board</th><th>Subtitle</th><th>PPH</th><th>Posters</th><th>Posts</th></tr>
 <?php foreach ($boards as $b): ?>
-  <a href="/<?= $h($b['uri']) ?>/index.html"><b>/<?= $h($b['uri']) ?>/</b><br><?= $h($b['title']) ?><br><?= $b['pph'] ?> PPH</a>
+  <tr>
+    <td><a href="/<?= $h($b['uri']) ?>/index.html">/<?= $h($b['uri']) ?>/ - <?= $h($b['title']) ?></a></td>
+    <td><?= $h($b['subtitle'] ?? '') ?></td>
+    <td><?= (int)$b['pph'] ?></td>
+    <td><?= (int)$b['posters'] ?></td>
+    <td><?= (int)$b['posts'] ?></td>
+  </tr>
 <?php endforeach; ?>
+</table>
 </div>
 </body>
 </html>
@@ -50,16 +66,13 @@ foreach (require 'inc/visible-boards.php' as $b) {
 }
 header('Content-Type: application/json');
 header('Cache-Control: no-store');
-// Only decides whether to show the link; mod.php still checks the login
-if (isset($_COOKIE[$config['cookies']['mod']])) header('X-Mod: 1');
 echo json_encode($list);
 EOF
 
-cat > js/boardbar-v3.js << 'EOF'
+cat > js/boardbar-v4.js << 'EOF'
 document.addEventListener('DOMContentLoaded', function () {
-    var isMod = false;
     fetch('/boardbar.php', { cache: 'no-store' })
-        .then(function (r) { isMod = r.headers.get('X-Mod') === '1'; return r.json(); })
+        .then(function (r) { return r.json(); })
         .then(function (boards) {
             document.querySelectorAll('.boardlist').forEach(function (el) { el.remove(); });
             var bar = document.createElement('nav');
@@ -71,7 +84,6 @@ document.addEventListener('DOMContentLoaded', function () {
                 a.title = title;
                 bar.append('[ ', a, ' ] ');
             }
-            if (isMod) add('/mod.php?/', 'Dash', 'Mod dashboard');
             add('/', 'Home', 'Home');
             add('/catalog.php', 'Catalog', 'Catalog');
             add('/rules.html', 'Rules', 'Rules');
@@ -79,11 +91,21 @@ document.addEventListener('DOMContentLoaded', function () {
                 add('/' + encodeURIComponent(b.uri) + '/index.html', b.uri, b.title);
             });
             document.body.prepend(bar);
+            // The login page has a "login" button; the dashboard does not
+            fetch('/mod.php?/', { cache: 'no-store', credentials: 'same-origin' })
+                .then(function (r) { return r.ok ? r.text() : ''; })
+                .then(function (html) {
+                    if (!html || html.indexOf('name="login"') !== -1) return;
+                    var a = document.createElement('a');
+                    a.href = '/mod.php?/';
+                    a.textContent = 'Dash';
+                    bar.prepend('[ ', a, ' ] ');
+                });
         });
 });
 EOF
 
-sed -i "s#js/boardbar-v2\.js#js/boardbar-v3.js#g; s#js/boardbar\.js#js/boardbar-v3.js#g" inc/instance-config.php
+sed -i "s#js/boardbar-v2\.js#js/boardbar-v4.js#g; s#js/boardbar\.js#js/boardbar-v4.js#g; s#js/boardbar-v3\.js#js/boardbar-v4.js#g" inc/instance-config.php
 
 for f in index.php boardbar.php inc/instance-config.php; do
     php -l "$f"
